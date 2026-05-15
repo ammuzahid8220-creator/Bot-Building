@@ -1,0 +1,534 @@
+"""
+Quotex Binary Options Prediction Bot
+=====================================
+Real-time multi-pair prediction using RSI, Bollinger Bands,
+Candlestick Patterns, and Extra Future trend analysis.
+
+Requirements:
+    pip install websockets aiohttp pandas numpy ta colorama tabulate
+
+Data Source: Twelve Data WebSocket API (free tier available)
+Sign up at: https://twelvedata.com/apikey  (free key works)
+
+Usage:
+    python quotex_prediction_bot.py --apikey YOUR_API_KEY
+
+    # Run in demo mode (simulated data, no API key needed):
+    python quotex_prediction_bot.py --demo
+"""
+
+import asyncio
+import json
+import time
+import random
+import argparse
+import statistics
+from collections import deque
+from datetime import datetime, timezone
+from typing import Optional
+
+import numpy as np
+
+try:
+    import websockets
+    WEBSOCKETS_AVAILABLE = True
+except ImportError:
+    WEBSOCKETS_AVAILABLE = False
+
+try:
+    from colorama import init, Fore, Back, Style
+    init(autoreset=True)
+    COLORAMA_AVAILABLE = True
+except ImportError:
+    COLORAMA_AVAILABLE = False
+
+# ─────────────────────────────────────────────
+#  Configuration
+# ─────────────────────────────────────────────
+PAIRS = [
+    "USD/JPY", "USD/CAD", "USD/BRL",
+    "USD/BDT", "USD/INR", "USD/PKR",
+    "EUR/JPY", "EUR/USD",
+]
+
+# Twelve Data uses format like "USD/JPY"
+TIMEFRAME   = "1min"
+RSI_PERIOD  = 14
+BB_PERIOD   = 20
+BB_STD      = 2.0
+HISTORY_LEN = 60   # candles kept in memory per pair
+EXTRA_WINDOW = 10  # candles for Extra Future trend analysis
+
+# ─────────────────────────────────────────────
+#  Colour helpers (graceful degradation)
+# ─────────────────────────────────────────────
+def _c(text, colour_code):
+    if COLORAMA_AVAILABLE:
+        return colour_code + text + Style.RESET_ALL
+    return text
+
+def green(t):  return _c(t, Fore.GREEN)
+def red(t):    return _c(t, Fore.RED)
+def cyan(t):   return _c(t, Fore.CYAN)
+def yellow(t): return _c(t, Fore.YELLOW)
+def bold(t):   return _c(t, Style.BRIGHT)
+def dim(t):    return _c(t, Style.DIM)
+
+# ─────────────────────────────────────────────
+#  Technical Indicator Engine
+# ─────────────────────────────────────────────
+class Indicators:
+    """Pure-Python indicator calculations (no external TA library required)."""
+
+    @staticmethod
+    def rsi(closes: list[float], period: int = 14) -> Optional[float]:
+        if len(closes) < period + 1:
+            return None
+        deltas = [closes[i] - closes[i-1] for i in range(1, len(closes))]
+        gains  = [d if d > 0 else 0.0 for d in deltas]
+        losses = [-d if d < 0 else 0.0 for d in deltas]
+
+        avg_gain = sum(gains[:period]) / period
+        avg_loss = sum(losses[:period]) / period
+
+        for i in range(period, len(gains)):
+            avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+            avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+
+        if avg_loss == 0:
+            return 100.0
+        rs = avg_gain / avg_loss
+        return round(100.0 - (100.0 / (1.0 + rs)), 2)
+
+    @staticmethod
+    def bollinger_bands(closes: list[float], period: int = 20, num_std: float = 2.0):
+        if len(closes) < period:
+            return None, None, None
+        window = closes[-period:]
+        mid    = sum(window) / period
+        std    = statistics.stdev(window)
+        upper  = mid + num_std * std
+        lower  = mid - num_std * std
+        return round(upper, 6), round(mid, 6), round(lower, 6)
+
+    @staticmethod
+    def detect_pattern(candles: list[dict]) -> str:
+        """
+        Detect the most recent candlestick pattern.
+        Returns: 'Bullish Engulfing', 'Bearish Engulfing', 'Doji',
+                 'Hammer', 'Shooting Star', or 'None'
+        """
+        if len(candles) < 2:
+            return "None"
+
+        prev = candles[-2]
+        curr = candles[-1]
+
+        o1, c1 = float(prev["open"]), float(prev["close"])
+        o2, c2 = float(curr["open"]), float(curr["close"])
+        h2, l2 = float(curr["high"]), float(curr["low"])
+
+        body2  = abs(c2 - o2)
+        range2 = h2 - l2 if h2 != l2 else 1e-10
+        body1  = abs(c1 - o1)
+
+        # Doji: tiny body relative to range
+        if body2 / range2 < 0.1:
+            return "Doji"
+
+        upper_wick = h2 - max(o2, c2)
+        lower_wick = min(o2, c2) - l2
+
+        # Hammer (bullish): small body at top, long lower wick
+        if (lower_wick > 2 * body2) and (upper_wick < body2) and c2 > o2:
+            return "Hammer"
+
+        # Shooting Star (bearish): small body at bottom, long upper wick
+        if (upper_wick > 2 * body2) and (lower_wick < body2) and c2 < o2:
+            return "Shooting Star"
+
+        # Bullish Engulfing
+        if c1 < o1 and c2 > o2 and c2 > o1 and o2 < c1:
+            return "Bullish Engulfing"
+
+        # Bearish Engulfing
+        if c1 > o1 and c2 < o2 and c2 < o1 and o2 > c1:
+            return "Bearish Engulfing"
+
+        return "None"
+
+    @staticmethod
+    def extra_future_trend(candles: list[dict], window: int = 10) -> tuple[str, float]:
+        """
+        Analyse the last `window` candles to predict next candle direction.
+        Returns (direction: 'CALL'|'PUT', strength: 0.0-1.0)
+        """
+        if len(candles) < window:
+            return "CALL", 0.5
+
+        recent = candles[-window:]
+        closes = [float(c["close"]) for c in recent]
+        opens  = [float(c["open"])  for c in recent]
+
+        # 1. Trend slope (linear regression direction)
+        n = len(closes)
+        x_mean = (n - 1) / 2
+        y_mean = sum(closes) / n
+        num   = sum((i - x_mean) * (closes[i] - y_mean) for i in range(n))
+        denom = sum((i - x_mean) ** 2 for i in range(n))
+        slope = num / denom if denom != 0 else 0
+
+        # 2. Bullish/bearish candle ratio
+        bull_count = sum(1 for c in recent if float(c["close"]) > float(c["open"]))
+        bear_count = window - bull_count
+        bull_ratio = bull_count / window  # 0 to 1
+
+        # 3. Momentum: last 3 closes vs first 3 closes
+        early_avg = sum(closes[:3]) / 3
+        late_avg  = sum(closes[-3:]) / 3
+        momentum  = (late_avg - early_avg) / early_avg if early_avg != 0 else 0
+
+        # Combine signals
+        slope_score    = 1.0 if slope > 0 else 0.0
+        momentum_score = 1.0 if momentum > 0 else 0.0
+        ratio_score    = bull_ratio
+
+        combined = (slope_score * 0.4) + (ratio_score * 0.35) + (momentum_score * 0.25)
+
+        direction = "CALL" if combined >= 0.5 else "PUT"
+        strength  = combined if direction == "CALL" else (1.0 - combined)
+        return direction, round(strength, 4)
+
+
+# ─────────────────────────────────────────────
+#  Prediction Engine
+# ─────────────────────────────────────────────
+class PredictionEngine:
+    def __init__(self):
+        self.ind = Indicators()
+
+    def predict(self, candles: list[dict]) -> dict:
+        if len(candles) < RSI_PERIOD + 2:
+            return {
+                "direction": "WAIT", "confidence": 0,
+                "rsi": None, "bb_pos": "—", "pattern": "—",
+                "extra_dir": "—", "extra_str": 0,
+            }
+
+        closes = [float(c["close"]) for c in candles]
+        last   = float(candles[-1]["close"])
+
+        # ── Indicators ──────────────────────────────────────────
+        rsi               = self.ind.rsi(closes, RSI_PERIOD)
+        bb_upper, bb_mid, bb_lower = self.ind.bollinger_bands(closes, BB_PERIOD, BB_STD)
+        pattern           = self.ind.detect_pattern(candles)
+        extra_dir, extra_str = self.ind.extra_future_trend(candles, EXTRA_WINDOW)
+
+        # ── Scoring (votes + weights) ────────────────────────────
+        call_score = 0.0
+        put_score  = 0.0
+
+        # RSI (weight 0.30)
+        rsi_signal = "NEUTRAL"
+        if rsi is not None:
+            if rsi < 30:
+                call_score += 0.30
+                rsi_signal = "OVERSOLD→CALL"
+            elif rsi > 70:
+                put_score += 0.30
+                rsi_signal = "OVERBOUGHT→PUT"
+            elif rsi < 50:
+                call_score += 0.10
+            else:
+                put_score += 0.10
+
+        # Bollinger Bands (weight 0.25)
+        bb_pos = "MID"
+        if bb_upper and bb_lower:
+            if last <= bb_lower:
+                call_score += 0.25
+                bb_pos = "LOWER→CALL"
+            elif last >= bb_upper:
+                put_score += 0.25
+                bb_pos = "UPPER→PUT"
+            elif last > bb_mid:
+                put_score += 0.05
+                bb_pos = "ABOVE MID"
+            else:
+                call_score += 0.05
+                bb_pos = "BELOW MID"
+
+        # Candlestick Pattern (weight 0.20)
+        if pattern in ("Bullish Engulfing", "Hammer"):
+            call_score += 0.20
+        elif pattern in ("Bearish Engulfing", "Shooting Star"):
+            put_score += 0.20
+        elif pattern == "Doji":
+            pass  # neutral – no vote
+
+        # Extra Future trend (weight 0.25)
+        if extra_dir == "CALL":
+            call_score += 0.25 * extra_str
+        else:
+            put_score += 0.25 * extra_str
+
+        # ── Final decision ───────────────────────────────────────
+        total = call_score + put_score
+        if total == 0:
+            direction  = "WAIT"
+            confidence = 0
+        elif call_score > put_score:
+            direction  = "CALL"
+            confidence = int((call_score / total) * 100)
+        else:
+            direction  = "PUT"
+            confidence = int((put_score / total) * 100)
+
+        return {
+            "direction":  direction,
+            "confidence": confidence,
+            "rsi":        rsi,
+            "rsi_signal": rsi_signal,
+            "bb_pos":     bb_pos,
+            "pattern":    pattern,
+            "extra_dir":  extra_dir,
+            "extra_str":  int(extra_str * 100),
+            "last_price": last,
+        }
+
+
+# ─────────────────────────────────────────────
+#  Demo-mode candle generator (no API needed)
+# ─────────────────────────────────────────────
+BASE_PRICES = {
+    "USD/JPY": 157.40, "USD/CAD": 1.3650, "USD/BRL": 5.1200,
+    "USD/BDT": 110.50, "USD/INR": 83.90,  "USD/PKR": 278.60,
+    "EUR/JPY": 169.20, "EUR/USD": 1.0780,
+}
+
+def make_demo_candle(pair: str, prev_close: Optional[float] = None) -> dict:
+    base  = prev_close or BASE_PRICES.get(pair, 1.0)
+    move  = base * random.gauss(0, 0.0003)
+    open_ = round(base + move * 0.5, 5)
+    close = round(base + move, 5)
+    high  = round(max(open_, close) + abs(move) * random.uniform(0.1, 0.6), 5)
+    low   = round(min(open_, close) - abs(move) * random.uniform(0.1, 0.6), 5)
+    return {
+        "open": open_, "high": high, "low": low, "close": close,
+        "timestamp": int(time.time()),
+    }
+
+
+# ─────────────────────────────────────────────
+#  Display
+# ─────────────────────────────────────────────
+def print_header():
+    print("\n" + "═" * 80)
+    print(bold(cyan("  ██████╗ ██╗   ██╗ ██████╗ ████████╗███████╗██╗  ██╗")))
+    print(bold(cyan("  ██╔═══██╗██║   ██║██╔═══██╗╚══██╔══╝██╔════╝╚██╗██╔╝")))
+    print(bold(cyan("  ██║   ██║██║   ██║██║   ██║   ██║   █████╗   ╚███╔╝ ")))
+    print(bold(cyan("  ██║▄▄ ██║██║   ██║██║   ██║   ██║   ██╔══╝   ██╔██╗ ")))
+    print(bold(cyan("  ╚██████╔╝╚██████╔╝╚██████╔╝   ██║   ███████╗██╔╝ ██╗")))
+    print(bold(cyan("   ╚══▀▀═╝  ╚═════╝  ╚═════╝    ╚═╝   ╚══════╝╚═╝  ╚═╝")))
+    print(bold("           Binary Options Prediction Bot  v1.0"))
+    print("═" * 80)
+    print(dim("  Pairs: " + " | ".join(PAIRS)))
+    print(dim("  Indicators: RSI-14 · Bollinger Bands(20,2) · Candlestick · Extra Future"))
+    print("═" * 80 + "\n")
+
+
+def print_prediction(pair: str, result: dict):
+    ts       = datetime.now(timezone.utc).strftime("%H:%M:%S")
+    price    = f"{result['last_price']:.5f}"
+    direction = result["direction"]
+    conf     = result["confidence"]
+    rsi      = f"{result['rsi']:.1f}" if result["rsi"] else "—"
+    pattern  = result["pattern"]
+    bb_pos   = result["bb_pos"]
+    extra    = f"{result['extra_dir']} ({result['extra_str']}%)"
+
+    # Direction colour
+    if direction == "CALL":
+        dir_str = bold(green(f"▲ CALL"))
+    elif direction == "PUT":
+        dir_str = bold(red(f"▼ PUT "))
+    else:
+        dir_str = yellow("⏸ WAIT")
+
+    # Confidence bar
+    filled  = int(conf / 5)
+    bar     = "█" * filled + "░" * (20 - filled)
+    bar_str = green(bar) if direction == "CALL" else red(bar) if direction == "PUT" else dim(bar)
+
+    conf_colour = green if conf >= 70 else (yellow if conf >= 50 else red)
+
+    line = (
+        f"  {cyan(ts)} │ "
+        f"{bold(pair):12s} │ "
+        f"Price: {yellow(price):12s} │ "
+        f"Signal: {dir_str} │ "
+        f"Conf: {conf_colour(f'{conf:3d}%')} {bar_str} │ "
+        f"RSI: {rsi:6s} │ "
+        f"BB: {bb_pos:14s} │ "
+        f"Pattern: {pattern:20s} │ "
+        f"Extra: {extra}"
+    )
+    print(line)
+
+
+# ─────────────────────────────────────────────
+#  Live WebSocket Bot (Twelve Data)
+# ─────────────────────────────────────────────
+class QuotexBot:
+    def __init__(self, api_key: str, demo_mode: bool = False):
+        self.api_key   = api_key
+        self.demo_mode = demo_mode
+        self.candles: dict[str, deque] = {p: deque(maxlen=HISTORY_LEN) for p in PAIRS}
+        self.engine    = PredictionEngine()
+
+    # ── Demo loop ────────────────────────────────────────────────
+    async def run_demo(self):
+        print_header()
+        print(bold(yellow("  [DEMO MODE]  Simulated real-time data – no API key required.\n")))
+
+        # Seed candle history
+        for pair in PAIRS:
+            base = BASE_PRICES[pair]
+            for _ in range(HISTORY_LEN):
+                c = make_demo_candle(pair, base)
+                self.candles[pair].append(c)
+                base = c["close"]
+
+        interval = 5  # seconds between updates in demo
+        while True:
+            print(f"\n{'─'*80}")
+            print(dim(f"  Update  {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}"))
+            print(f"{'─'*80}")
+
+            for pair in PAIRS:
+                last_close = self.candles[pair][-1]["close"] if self.candles[pair] else None
+                new_candle = make_demo_candle(pair, last_close)
+                self.candles[pair].append(new_candle)
+
+                result = self.engine.predict(list(self.candles[pair]))
+                print_prediction(pair, result)
+
+            await asyncio.sleep(interval)
+
+    # ── Live WebSocket (Twelve Data) ─────────────────────────────
+    async def run_live(self):
+        if not WEBSOCKETS_AVAILABLE:
+            print(red("  ERROR: 'websockets' package not installed."))
+            print("  Run:  pip install websockets")
+            return
+
+        print_header()
+        symbols = [p.replace("/", "") for p in PAIRS]  # e.g. USDJPY
+
+        # Twelve Data WebSocket URL
+        td_ws_url = "wss://ws.twelvedata.com/v1/quotes/price"
+
+        sub_msg = json.dumps({
+            "action":   "subscribe",
+            "params": {
+                "symbols": ",".join(symbols),
+                "apikey":  self.api_key,
+            }
+        })
+
+        print(f"  Connecting to Twelve Data WebSocket…\n")
+
+        # Track partial candle state per pair
+        candle_builders: dict[str, dict] = {}
+
+        async with websockets.connect(td_ws_url) as ws:
+            await ws.send(sub_msg)
+            print(green("  ✓ Subscribed. Receiving ticks…\n"))
+
+            async for raw in ws:
+                msg = json.loads(raw)
+                event = msg.get("event", "")
+
+                if event == "price":
+                    symbol = msg.get("symbol", "")
+                    price  = float(msg.get("price", 0))
+                    ts     = int(msg.get("timestamp", time.time()))
+
+                    # Map back to "XXX/YYY"
+                    pair = symbol[:3] + "/" + symbol[3:]
+                    if pair not in PAIRS:
+                        continue
+
+                    # Build 1-min candle
+                    minute = ts // 60
+                    if pair not in candle_builders or candle_builders[pair]["minute"] != minute:
+                        # Close old candle
+                        if pair in candle_builders:
+                            self.candles[pair].append(candle_builders[pair]["candle"])
+                        candle_builders[pair] = {
+                            "minute": minute,
+                            "candle": {"open": price, "high": price, "low": price, "close": price, "timestamp": ts}
+                        }
+                    else:
+                        c = candle_builders[pair]["candle"]
+                        c["high"]  = max(c["high"], price)
+                        c["low"]   = min(c["low"],  price)
+                        c["close"] = price
+                        candle_builders[pair]["candle"] = c
+
+                    # Predict every tick with current incomplete + historical candles
+                    all_candles = list(self.candles[pair]) + [candle_builders[pair]["candle"]]
+                    if len(all_candles) >= RSI_PERIOD + 2:
+                        result = self.engine.predict(all_candles)
+                        print_prediction(pair, result)
+
+                elif event == "heartbeat":
+                    pass  # silently ignore
+                elif event == "subscribe-status":
+                    status = msg.get("status", "")
+                    print(cyan(f"  [WS] {status}"))
+
+    def run(self):
+        if self.demo_mode:
+            asyncio.run(self.run_demo())
+        else:
+            asyncio.run(self.run_live())
+
+
+# ─────────────────────────────────────────────
+#  CLI entry-point
+# ─────────────────────────────────────────────
+def main():
+    parser = argparse.ArgumentParser(
+        description="Quotex Binary Options Prediction Bot",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  Demo mode (no API key):
+      python quotex_prediction_bot.py --demo
+
+  Live mode (Twelve Data):
+      python quotex_prediction_bot.py --apikey YOUR_API_KEY
+
+Get a free Twelve Data API key at: https://twelvedata.com/pricing
+(Free tier: 800 requests/day, WebSocket access included)
+        """
+    )
+    parser.add_argument("--apikey", type=str, default="",    help="Twelve Data API key")
+    parser.add_argument("--demo",   action="store_true",     help="Run in demo mode with simulated data")
+    args = parser.parse_args()
+
+    if not args.demo and not args.apikey:
+        print(yellow("\n  No API key supplied. Starting in DEMO mode.\n"
+                     "  Use --apikey YOUR_KEY for live data.\n"))
+        args.demo = True
+
+    bot = QuotexBot(api_key=args.apikey, demo_mode=args.demo)
+    try:
+        bot.run()
+    except KeyboardInterrupt:
+        print("\n\n" + bold(cyan("  Bot stopped.")) + "\n")
+
+
+if __name__ == "__main__":
+    main()
